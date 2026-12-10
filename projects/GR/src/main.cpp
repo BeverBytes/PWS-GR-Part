@@ -4,6 +4,20 @@
 #include "jaevan.h"
 #include <string.h>
 #include "mandelbrot.h"
+#include "fxcg/rtc.h"
+#include <stdlib.h>
+
+void* operator new[](size_t size) {
+    void* memory = malloc(size);
+    if (memory == nullptr) {
+        abort();
+    }
+    return memory;
+}
+
+void operator delete[](void* memory) noexcept {
+    free(memory);
+}
 
 void sendPacket(const JaevanPacket& p) {
     unsigned char TXbuffer[8 + p.dataLength];
@@ -21,23 +35,100 @@ void sendPacket(const JaevanPacket& p) {
     Serial_Write(TXbuffer, (p.dataLength+8));
 }
 
-void sendResults(const uint8_t* results, const uint8_t pointCount, const uint8_t c) {
+
+void sendResults(const uint8_t* results, const uint8_t byteCount, const uint8_t c) {
     JaevanProtocol jaevan;
     JaevanPacket p;
     p.sync1 = SYNC1;
     p.sync2 = SYNC2;
     p.destination = JaevanProtocol::Direction::toUSB;
     p.command = c;
-    p.dataLength = pointCount + 2;
+    if (c != FlopBenchCommand) {
+        p.dataLength = byteCount + 2;
+    } else {
+        p.dataLength = byteCount + 1;
+    }
     p.data[0] = 0xBA;
-    p.data[1] = pointCount;
-    for (uint8_t i = 0; i < pointCount; i++) {
-        p.data[2 + i] = results[i];
+    if (c != FlopBenchCommand) {
+        p.data[1] = byteCount;
+        for (uint8_t i = 0; i < byteCount; i++) {
+            p.data[2 + i] = results[i];
+        }
+    } else {
+        for (uint8_t i = 0; i < sizeof(float); i++) {
+            p.data[i+1] = results[i];
+        }
     }
     Checksum CK = jaevan.calculateChecksumPacket(p);
     p.checksumA = CK.A;
     p.checksumB = CK.B;
     sendPacket(p);
+}
+
+float calcFlops(float A[32][32], float B[32][32], int rowsA, int colsA, int rowsB, int colsB) {
+    if (colsA != rowsB) {
+        return -1.0f;
+    }
+
+    static float C[32][32];
+
+    int tmp = RTC_GetTicks();
+    uint32_t flops = 0;
+
+    for (int i = 0; i < rowsA; ++i) {
+        for (int j = 0; j < colsB; ++j) {
+            C[i][j] = 0;
+
+            for (int k = 0; k < colsA; ++k) {
+                C[i][j] += A[i][k] * B[k][j];
+                flops += 2;
+            }
+        }
+    }
+
+    int ticks = RTC_GetTicks() - tmp;
+    if (ticks == 0)
+        ticks = 1;
+
+    float seconds = ticks / 128.0f;
+
+    return (float)(flops / seconds);
+}
+
+void runFlopBench(const uint8_t* data, uint16_t length) {
+
+    int rowsA = data[1];
+    int colsA = data[2];
+    int rowsB = data[3];
+    int colsB = data[4];
+
+    if (rowsA > 32 || colsA > 32 ||
+        rowsB > 32 || colsB > 32 ||
+        colsA != rowsB) {
+        return;
+    }
+
+    static float A[32][32];
+    static float B[32][32];
+
+    for (int i = 0; i < rowsA; ++i) {
+        for (int j = 0; j < colsA; ++j) {
+            A[i][j] = data[5 + i * colsA + j];
+        }
+    }
+
+    for (int i = 0; i < rowsB; ++i) {
+        for (int j = 0; j < colsB; ++j) {
+            B[i][j] = data[5 + rowsA * colsA + i * colsB + j];
+        }
+    }
+
+    float flops = calcFlops(A, B, rowsA, colsA, rowsB, colsB);
+
+    uint8_t r[sizeof(float)];
+    memcpy(r, &flops, sizeof(float));
+
+    sendResults(r, sizeof(float), FlopBenchCommand);
 }
 
 void runMandelbrot(const complexFloat* complexPoints, const uint8_t pointCount) {
@@ -148,6 +239,11 @@ void handlePacket(const JaevanPacket& p) {
             response.checksumB = CK.B;
             sendPacket(response);
         }
+    } else if (p.command == FlopBenchCommand) {
+        if (p.data[0] == 0xD1) {
+            runFlopBench(p.data, p.dataLength);
+        }
+
     }
     return;
 }
